@@ -1,0 +1,85 @@
+<?php
+session_start();
+require_once 'config.php';
+
+if ($_SERVER['REQUEST_METHOD'] == 'POST') {
+    $nom = htmlspecialchars($_POST['nom']);
+    $prenom = htmlspecialchars($_POST['prenom']);
+    $contact = htmlspecialchars($_POST['contact']);
+    $ville = htmlspecialchars($_POST['ville']);
+    $adresse = htmlspecialchars($_POST['adresse']);
+    $password = $_POST['password'];
+    $confirm_password = $_POST['confirm_password'];
+    
+    // Validation
+    $errors = [];
+    
+    if (empty($nom)) $errors[] = "Le nom est requis";
+    if (empty($prenom)) $errors[] = "Le prénom est requis";
+    if (empty($contact)) $errors[] = "Le contact est requis";
+    if (empty($ville)) $errors[] = "La ville est requise";
+    if (empty($adresse)) $errors[] = "L'adresse est requise";
+    if (empty($password)) $errors[] = "Le mot de passe est requis";
+    if ($password !== $confirm_password) $errors[] = "Les mots de passe ne correspondent pas";
+    
+    // Vérifier si email ou téléphone existe déjà
+    if (!empty($contact)) {
+        $stmt = $conn->prepare("SELECT id FROM utilisateurs WHERE email = ? OR telephone = ?");
+        $stmt->execute([$contact, $contact]);
+        if ($stmt->rowCount() > 0) {
+            $errors[] = "Cet email ou numéro de téléphone est déjà utilisé";
+        }
+    }
+    
+    if (empty($errors)) {
+        // Déterminer si c'est un email ou téléphone
+        $email = null;
+        $telephone = null;
+        
+        if (filter_var($contact, FILTER_VALIDATE_EMAIL)) {
+            $email = $contact;
+        } else {
+            $telephone = $contact;
+        }
+        
+        // Hacher le mot de passe
+        $hashed_password = password_hash($password, PASSWORD_DEFAULT);
+        
+        // Insérer dans la base de données
+        $stmt = $conn->prepare("
+            INSERT INTO utilisateurs (nom, prenom, email, telephone, ville, adresse, mot_de_passe)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ");
+        
+        try {
+            $stmt->execute([$nom, $prenom, $email, $telephone, $ville, $adresse, $hashed_password]);
+            $user_id = $conn->lastInsertId();
+            
+            // Créer la session
+            $_SESSION['user_id'] = $user_id;
+            $_SESSION['user_nom'] = $nom;
+            $_SESSION['user_prenom'] = $prenom;
+            $_SESSION['user_email'] = $email;
+            $_SESSION['user_ville'] = $ville;
+            
+            // Redirection vers le profil
+            header("Location: profil.php");
+            exit();
+            
+        } catch(PDOException $e) {
+            $errors[] = "Erreur lors de l'inscription : " . $e->getMessage();
+        }
+    }
+    
+    // S'il y a des erreurs, les afficher
+    if (!empty($errors)) {
+        $_SESSION['errors'] = $errors;
+        $_SESSION['old_data'] = $_POST;
+        header("Location: inscription.html");
+        exit();
+    }
+} else {
+    header("Location: inscription.html");
+    exit();
+}
+?> 

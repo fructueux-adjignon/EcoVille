@@ -1,0 +1,113 @@
+<?php
+require_once 'config.php';
+
+// Insérer des partenaires
+$partenaires = [
+    ['nom' => 'Supermarché Match', 'secteur' => 'Alimentation', 'logo' => 'https://via.placeholder.com/100/4CAF50/FFFFFF?text=M'],
+    ['nom' => 'Pharmacie du Centre', 'secteur' => 'Santé', 'logo' => 'https://via.placeholder.com/100/2196F3/FFFFFF?text=P'],
+    ['nom' => 'Restaurant Le Bon Goût', 'secteur' => 'Restauration', 'logo' => 'https://via.placeholder.com/100/FF9800/FFFFFF?text=R'],
+    ['nom' => 'Librairie Savoir', 'secteur' => 'Culture', 'logo' => 'https://via.placeholder.com/100/9C27B0/FFFFFF?text=L'],
+    ['nom' => 'Mairie de Parakou', 'secteur' => 'Institution', 'logo' => 'https://via.placeholder.com/100/607D8B/FFFFFF?text=MP']
+];
+
+foreach ($partenaires as $partenaire) {
+    $stmt = $conn->prepare("
+        INSERT INTO partenaires (nom, secteur, logo, description, actif) 
+        VALUES (?, ?, ?, ?, 1)
+    ");
+    $stmt->execute([
+        $partenaire['nom'],
+        $partenaire['secteur'],
+        $partenaire['logo'],
+        "Partenaire officiel EcoParakou - " . $partenaire['secteur']
+    ]);
+}
+
+echo "Partenaires insérés.<br>";
+
+// Insérer des récompenses
+$recompenses = [
+    [
+        'titre' => 'Bon d\'achat 5000 FCFA',
+        'description' => 'Bon d\'achat valable dans tous les supermarchés Match de Parakou',
+        'points' => 500,
+        'categorie' => 'bon_achat',
+        'partenaire_id' => 1,
+        'quantite' => 20
+    ],
+    [
+        'titre' => 'Kit de produits d\'hygiène',
+        'description' => 'Pack complet de produits d\'hygiène (savon, dentifrice, brosse à dents)',
+        'points' => 300,
+        'categorie' => 'cadeau',
+        'partenaire_id' => 2,
+        'quantite' => 15
+    ],
+    [
+        'titre' => 'Menu découverte',
+        'description' => 'Menu spécial pour 2 personnes au restaurant Le Bon Goût',
+        'points' => 400,
+        'categorie' => 'service',
+        'partenaire_id' => 3,
+        'quantite' => 10
+    ],
+    [
+        'titre' => 'Livre écologie',
+        'description' => 'Sélection de livres sur l\'écologie et le développement durable',
+        'points' => 250,
+        'categorie' => 'cadeau',
+        'partenaire_id' => 4,
+        'quantite' => 30
+    ],
+    [
+        'titre' => 'Certificat de reconnaissance',
+        'description' => 'Certificat officiel de la Mairie pour votre engagement écologique',
+        'points' => 1000,
+        'categorie' => 'reconnaissance',
+        'partenaire_id' => 5,
+        'quantite' => -1
+    ],
+    [
+        'titre' => 'Réduction 20% pharmacie',
+        'description' => 'Réduction de 20% sur tous les produits de la pharmacie (hors médicaments)',
+        'points' => 200,
+        'categorie' => 'reduction',
+        'partenaire_id' => 2,
+        'quantite' => 50
+    ],
+    [
+        'titre' => 'Atelier jardinage',
+        'description' => 'Participation à un atelier de jardinage urbain organisé par la Mairie',
+        'points' => 150,
+        'categorie' => 'service',
+        'partenaire_id' => 5,
+        'quantite' => 25
+    ],
+    [
+        'titre' => 'Gourde réutilisable',
+        'description' => 'Gourde en inox EcoParakou - 750ml',
+        'points' => 350,
+        'categorie' => 'cadeau',
+        'partenaire_id' => 5,
+        'quantite' => 40
+    ]
+];
+
+foreach ($recompenses as $recompense) {
+    $stmt = $conn->prepare("
+        INSERT INTO recompenses (titre, description, points_requis, categorie, partenaire_id, quantite_disponible, actif) 
+        VALUES (?, ?, ?, ?, ?, ?, 1)
+    ");
+    $stmt->execute([
+        $recompense['titre'],
+        $recompense['description'],
+        $recompense['points'],
+        $recompense['categorie'],
+        $recompense['partenaire_id'],
+        $recompense['quantite']
+    ]);
+}
+
+echo "Récompenses insérées.<br>";
+echo "Initialisation terminée!";
+?>

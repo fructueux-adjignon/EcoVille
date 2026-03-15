@@ -1,0 +1,1285 @@
+<?php
+session_start();
+require_once 'config.php';
+
+// Vérifier si l'utilisateur est connecté
+if (!isset($_SESSION['user_id'])) {
+    header("Location: connexion.html");
+    exit();
+}
+
+$user_id = $_SESSION['user_id'];
+
+// Récupérer les informations de l'utilisateur
+$stmt_user = $conn->prepare("
+    SELECT nom, prenom, points, DATE(date_inscription) as date_inscription
+    FROM utilisateurs 
+    WHERE id = ?
+");
+$stmt_user->execute([$user_id]);
+$user = $stmt_user->fetch(PDO::FETCH_ASSOC);
+
+$user_points = $user['points'] ?? 0;
+
+// Récupérer les récompenses disponibles
+$stmt = $conn->prepare("
+    SELECT r.*, 
+           p.nom as partenaire_nom, 
+           p.logo as partenaire_logo,
+           p.secteur as partenaire_secteur,
+           (r.quantite_disponible > 0 OR r.quantite_disponible = -1) as disponible
+    FROM recompenses r
+    LEFT JOIN partenaires p ON r.partenaire_id = p.id
+    WHERE r.actif = 1 
+    AND (r.quantite_disponible > 0 OR r.quantite_disponible = -1)
+    AND (r.date_fin IS NULL OR r.date_fin >= CURDATE())
+    ORDER BY 
+        CASE 
+            WHEN r.points_requis <= ? THEN 0 
+            ELSE 1 
+        END,
+        r.points_requis ASC,
+        r.date_debut DESC
+");
+$stmt->execute([$user_points]);
+$recompenses = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Récupérer les échanges de l'utilisateur
+$stmt_echanges = $conn->prepare("
+    SELECT e.*, 
+           r.titre, 
+           r.image,
+           p.nom as partenaire_nom,
+           DATE_FORMAT(e.date_echange, '%d/%m/%Y %H:%i') as date_echange_format,
+           DATE_FORMAT(e.date_expiration, '%d/%m/%Y') as date_expiration_format,
+           CASE e.statut
+               WHEN 'en_attente' THEN '⏳ En attente'
+               WHEN 'valide' THEN '✅ Validé'
+               WHEN 'utilise' THEN '🎁 Utilisé'
+               WHEN 'annule' THEN '❌ Annulé'
+               WHEN 'expire' THEN '⌛ Expiré'
+           END as statut_text,
+           CASE e.statut
+               WHEN 'en_attente' THEN 'status-waiting'
+               WHEN 'valide' THEN 'status-validated'
+               WHEN 'utilise' THEN 'status-used'
+               WHEN 'annule' THEN 'status-cancelled'
+               WHEN 'expire' THEN 'status-expired'
+           END as statut_class
+    FROM echange_recompenses e
+    JOIN recompenses r ON e.recompense_id = r.id
+    LEFT JOIN partenaires p ON r.partenaire_id = p.id
+    WHERE e.utilisateur_id = ?
+    ORDER BY e.date_echange DESC
+    LIMIT 20
+");
+$stmt_echanges->execute([$user_id]);
+$echanges = $stmt_echanges->fetchAll(PDO::FETCH_ASSOC);
+
+// Récupérer les statistiques des points
+$stmt_stats = $conn->prepare("
+    SELECT 
+        SUM(CASE WHEN type_transaction = 'signalement' THEN montant_points ELSE 0 END) as points_signalements,
+        SUM(CASE WHEN type_transaction = 'recompense' THEN montant_points ELSE 0 END) as points_echanges,
+        COUNT(DISTINCT DATE(date_transaction)) as jours_actifs
+    FROM transactions_points 
+    WHERE utilisateur_id = ?
+");
+$stmt_stats->execute([$user_id]);
+$stats = $stmt_stats->fetch(PDO::FETCH_ASSOC);
+
+// Traitement de l'échange
+if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['echanger'])) {
+    $recompense_id = intval($_POST['recompense_id']);
+    
+    // Vérifier la récompense
+    $stmt_check = $conn->prepare("
+        SELECT r.*, 
+               (r.quantite_disponible > 0 OR r.quantite_disponible = -1) as disponible
+        FROM recompenses r 
+        WHERE r.id = ? 
+        AND r.actif = 1 
+        AND (r.date_fin IS NULL OR r.date_fin >= CURDATE())
+    ");
+    $stmt_check->execute([$recompense_id]);
+    $recompense = $stmt_check->fetch(PDO::FETCH_ASSOC);
+    
+    if (!$recompense) {
+        $error = "Récompense non disponible.";
+    } elseif (!$recompense['disponible']) {
+        $error = "Cette récompense n'est plus disponible.";
+    } elseif ($user_points < $recompense['points_requis']) {
+        $error = "Vous n'avez pas assez de points pour cette récompense.";
+    } else {
+        // Générer un code unique
+        $code_echange = $recompense['code_prefix'] . '-' . strtoupper(substr(md5(uniqid() . $user_id), 0, 10));
+        
+        // Calculer la date d'expiration (30 jours)
+        $date_expiration = date('Y-m-d H:i:s', strtotime('+30 days'));
+        
+        // Démarrer une transaction
+        $conn->beginTransaction();
+        
+        try {
+            // Créer l'échange
+            $stmt_echange = $conn->prepare("
+                INSERT INTO echange_recompenses 
+                (utilisateur_id, recompense_id, points_utilises, code_echange, date_expiration)
+                VALUES (?, ?, ?, ?, ?)
+            ");
+            
+            $stmt_echange->execute([
+                $user_id, 
+                $recompense_id, 
+                $recompense['points_requis'], 
+                $code_echange,
+                $date_expiration
+            ]);
+            
+            $echange_id = $conn->lastInsertId();
+            
+            // Déduire les points de l'utilisateur
+            $new_points = $user_points - $recompense['points_requis'];
+            $stmt_update = $conn->prepare("UPDATE utilisateurs SET points = ? WHERE id = ?");
+            $stmt_update->execute([$new_points, $user_id]);
+            
+            // Mettre à jour la quantité disponible si limitée
+            if ($recompense['quantite_disponible'] > 0) {
+                $stmt_qty = $conn->prepare("
+                    UPDATE recompenses 
+                    SET quantite_disponible = quantite_disponible - 1 
+                    WHERE id = ?
+                ");
+                $stmt_qty->execute([$recompense_id]);
+            }
+            
+            // Enregistrer la transaction de points
+            $stmt_transaction = $conn->prepare("
+                INSERT INTO transactions_points (utilisateur_id, type_transaction, montant_points, description)
+                VALUES (?, 'recompense', ?, ?)
+            ");
+            $description_trans = "Échange récompense: " . $recompense['titre'];
+            $stmt_transaction->execute([$user_id, -$recompense['points_requis'], $description_trans]);
+            
+            // Valider la transaction
+            $conn->commit();
+            
+            // Mettre à jour la session
+            $_SESSION['user_points'] = $new_points;
+            $_SESSION['success'] = "Félicitations ! Vous avez échangé vos points contre : " . 
+                                  $recompense['titre'] . ". Code: <strong>" . $code_echange . "</strong>";
+            
+            header("Location: recompenses.php");
+            exit();
+            
+        } catch(PDOException $e) {
+            $conn->rollBack();
+            $error = "Erreur lors de l'échange : " . $e->getMessage();
+        }
+    }
+}
+
+// Récupérer les partenaires pour le filtre
+$stmt_partenaires = $conn->prepare("
+    SELECT id, nom, logo, secteur 
+    FROM partenaires 
+    WHERE actif = 1 
+    ORDER BY nom
+");
+$stmt_partenaires->execute();
+$partenaires = $stmt_partenaires->fetchAll(PDO::FETCH_ASSOC);
+?>
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Récompenses - EcoParakou</title>
+    <style>
+        * {
+            padding: 0;
+            margin: 0;
+            font-family: 'Gill Sans', 'Gill Sans MT', Calibri, 'Trebuchet MS', sans-serif;
+            box-sizing: border-box;
+        }
+        
+        body {
+            background-color: rgb(231, 231, 231);
+            color: #333;
+        }
+        
+        /* Header */
+        header {
+            background-color: rgb(48, 197, 48);
+            padding: 20px 0;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        
+        nav {
+            width: 90%;
+            margin: 0 auto;
+            max-width: 1200px;
+        }
+        
+        nav>ul {
+            display: flex;
+            list-style-type: none;
+            justify-content: flex-start;
+            flex-wrap: wrap;
+        }
+        
+        nav>ul>li {
+            margin-left: 30px;
+        }
+        
+        nav>ul>li:first-child {
+            margin-left: 0;
+        }
+        
+        nav>ul>li>a:hover {
+            border-bottom: solid 3px white;
+        }
+        
+        nav>ul>li>a {
+            color: white;
+            text-decoration: none;
+            font-weight: bold;
+            padding: 5px 0;
+            transition: all 0.3s;
+        }
+        
+        /* Main Content */
+        .container {
+            width: 90%;
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 20px 0;
+        }
+        
+        .page-title {
+            text-align: center;
+            margin: 40px 0 30px;
+            color: #333;
+        }
+        
+        .page-title span {
+            color: rgb(48, 197, 48);
+        }
+        
+        /* Points Banner */
+        .points-banner {
+            background: linear-gradient(135deg, rgb(48, 197, 48), #2ecc71);
+            color: white;
+            padding: 30px;
+            border-radius: 20px;
+            text-align: center;
+            box-shadow: 0 5px 20px rgba(46, 204, 113, 0.3);
+            margin-bottom: 40px;
+            position: relative;
+            overflow: hidden;
+        }
+        
+        .points-banner::before {
+            content: '';
+            position: absolute;
+            top: -50%;
+            right: -50%;
+            width: 200px;
+            height: 200px;
+            background: rgba(255,255,255,0.1);
+            border-radius: 50%;
+        }
+        
+        .points-banner h2 {
+            font-size: 24px;
+            margin-bottom: 10px;
+            position: relative;
+            z-index: 1;
+        }
+        
+        .points-count {
+            font-size: 56px;
+            font-weight: bold;
+            margin: 20px 0;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.2);
+            position: relative;
+            z-index: 1;
+        }
+        
+        .points-info {
+            font-size: 16px;
+            opacity: 0.9;
+            position: relative;
+            z-index: 1;
+        }
+        
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin: 30px 0;
+        }
+        
+        .stat-card {
+            background: white;
+            padding: 20px;
+            border-radius: 15px;
+            text-align: center;
+            box-shadow: 0 3px 10px rgba(0,0,0,0.1);
+        }
+        
+        .stat-value {
+            font-size: 32px;
+            font-weight: bold;
+            color: rgb(48, 197, 48);
+            margin: 10px 0;
+        }
+        
+        .stat-label {
+            color: #666;
+            font-size: 14px;
+        }
+        
+        /* Filters */
+        .filters-section {
+            background: white;
+            padding: 25px;
+            border-radius: 15px;
+            margin-bottom: 30px;
+            box-shadow: 0 3px 10px rgba(0,0,0,0.1);
+        }
+        
+        .filter-group {
+            margin-bottom: 20px;
+        }
+        
+        .filter-group h4 {
+            margin-bottom: 15px;
+            color: #333;
+        }
+        
+        .filter-tags {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        
+        .filter-tag {
+            padding: 8px 18px;
+            background: #f0f0f0;
+            border: none;
+            border-radius: 20px;
+            cursor: pointer;
+            font-size: 14px;
+            transition: all 0.3s;
+        }
+        
+        .filter-tag:hover,
+        .filter-tag.active {
+            background: rgb(48, 197, 48);
+            color: white;
+        }
+        
+        .partner-filters {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 15px;
+            align-items: center;
+        }
+        
+        .partner-filter {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            cursor: pointer;
+            padding: 5px 10px;
+            border-radius: 10px;
+            transition: background 0.3s;
+        }
+        
+        .partner-filter:hover {
+            background: #f5f5f5;
+        }
+        
+        .partner-logo-small {
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            object-fit: cover;
+        }
+        
+        /* Rewards Grid */
+        .recompenses-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+            gap: 30px;
+            margin-bottom: 50px;
+        }
+        
+        .recompense-card {
+            background: white;
+            border-radius: 15px;
+            overflow: hidden;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+            transition: transform 0.3s, box-shadow 0.3s;
+            display: flex;
+            flex-direction: column;
+        }
+        
+        .recompense-card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 25px rgba(0,0,0,0.15);
+        }
+        
+        .recompense-image {
+            height: 180px;
+            background: linear-gradient(135deg, #f5f7fa, #c3cfe2);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            position: relative;
+        }
+        
+        .recompense-image img {
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: cover;
+        }
+        
+        .recompense-badge {
+            position: absolute;
+            top: 15px;
+            right: 15px;
+            background: rgba(0,0,0,0.7);
+            color: white;
+            padding: 5px 10px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        
+        .recompense-content {
+            padding: 25px;
+            flex-grow: 1;
+            display: flex;
+            flex-direction: column;
+        }
+        
+        .recompense-category {
+            display: inline-block;
+            padding: 5px 12px;
+            border-radius: 15px;
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 12px;
+            align-self: flex-start;
+        }
+        
+        .category-bon_achat { background: #e3f2fd; color: #1976d2; }
+        .category-cadeau { background: #f3e5f5; color: #7b1fa2; }
+        .category-service { background: #e8f5e9; color: #388e3c; }
+        .category-reconnaissance { background: #fff3e0; color: #f57c00; }
+        .category-reduction { background: #fce4ec; color: #c2185b; }
+        
+        .recompense-title {
+            font-size: 20px;
+            margin-bottom: 12px;
+            color: #333;
+            line-height: 1.3;
+        }
+        
+        .recompense-description {
+            color: #666;
+            margin-bottom: 20px;
+            line-height: 1.5;
+            flex-grow: 1;
+        }
+        
+        .recompense-partner {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin: 15px 0;
+            padding: 12px;
+            background: #f9f9f9;
+            border-radius: 10px;
+        }
+        
+        .partner-logo {
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            object-fit: cover;
+            border: 2px solid #eee;
+        }
+        
+        .partner-info h5 {
+            margin-bottom: 3px;
+            color: #333;
+        }
+        
+        .partner-info p {
+            font-size: 12px;
+            color: #666;
+        }
+        
+        .recompense-footer {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding-top: 20px;
+            border-top: 1px solid #eee;
+        }
+        
+        .points-badge {
+            background: linear-gradient(135deg, #ffcc00, #ff9900);
+            color: #333;
+            padding: 10px 20px;
+            border-radius: 20px;
+            font-weight: bold;
+            font-size: 18px;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+        
+        .points-badge::before {
+            content: '⭐';
+        }
+        
+        .btn-echanger {
+            background: rgb(48, 197, 48);
+            color: white;
+            border: none;
+            padding: 12px 25px;
+            border-radius: 25px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.3s;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        
+        .btn-echanger:hover {
+            background: rgb(40, 170, 40);
+            transform: scale(1.05);
+        }
+        
+        .btn-echanger.disabled {
+            background: #ccc;
+            cursor: not-allowed;
+            transform: none;
+        }
+        
+        /* Exchange History */
+        .echanges-section {
+            background: white;
+            border-radius: 15px;
+            padding: 30px;
+            margin-top: 50px;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+        }
+        
+        .section-title {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 25px;
+        }
+        
+        .section-title h3 {
+            color: rgb(48, 197, 48);
+            margin: 0;
+        }
+        
+        .echanges-list {
+            display: grid;
+            gap: 15px;
+        }
+        
+        .echange-item {
+            background: #f9f9f9;
+            padding: 20px;
+            border-radius: 10px;
+            display: grid;
+            grid-template-columns: auto 1fr auto;
+            gap: 20px;
+            align-items: center;
+            transition: background 0.3s;
+        }
+        
+        .echange-item:hover {
+            background: #f0f0f0;
+        }
+        
+        .echange-image {
+            width: 60px;
+            height: 60px;
+            border-radius: 10px;
+            object-fit: cover;
+            background: #eee;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 24px;
+            color: #999;
+        }
+        
+        .echange-info {
+            flex-grow: 1;
+        }
+        
+        .echange-info h4 {
+            margin-bottom: 8px;
+            color: #333;
+        }
+        
+        .echange-details {
+            display: flex;
+            gap: 15px;
+            color: #666;
+            font-size: 14px;
+        }
+        
+        .echange-code {
+            background: #333;
+            color: white;
+            padding: 10px 15px;
+            border-radius: 10px;
+            font-family: 'Courier New', monospace;
+            font-weight: bold;
+            font-size: 14px;
+            text-align: center;
+            min-width: 120px;
+        }
+        
+        .echange-status {
+            display: inline-block;
+            padding: 5px 12px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: bold;
+            margin-top: 5px;
+        }
+        
+        .status-waiting { background: #fff3cd; color: #856404; }
+        .status-validated { background: #d4edda; color: #155724; }
+        .status-used { background: #d1ecf1; color: #0c5460; }
+        .status-cancelled { background: #f8d7da; color: #721c24; }
+        .status-expired { background: #e2e3e5; color: #383d41; }
+        
+        /* Modal */
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.5);
+            z-index: 1000;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+        
+        .modal-content {
+            background: white;
+            padding: 40px;
+            border-radius: 20px;
+            max-width: 500px;
+            width: 100%;
+            text-align: center;
+            position: relative;
+            animation: modalSlideIn 0.3s ease;
+        }
+        
+        @keyframes modalSlideIn {
+            from {
+                opacity: 0;
+                transform: translateY(-20px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+        
+        .modal-close {
+            position: absolute;
+            top: 15px;
+            right: 15px;
+            background: none;
+            border: none;
+            font-size: 24px;
+            cursor: pointer;
+            color: #666;
+        }
+        
+        .modal-icon {
+            font-size: 48px;
+            margin-bottom: 20px;
+            color: rgb(48, 197, 48);
+        }
+        
+        .modal-buttons {
+            display: flex;
+            gap: 15px;
+            justify-content: center;
+            margin-top: 30px;
+        }
+        
+        .btn-confirm {
+            background: rgb(48, 197, 48);
+            color: white;
+            border: none;
+            padding: 12px 30px;
+            border-radius: 25px;
+            font-weight: bold;
+            cursor: pointer;
+            flex: 1;
+            max-width: 200px;
+        }
+        
+        .btn-cancel {
+            background: #f0f0f0;
+            color: #333;
+            border: none;
+            padding: 12px 30px;
+            border-radius: 25px;
+            font-weight: bold;
+            cursor: pointer;
+            flex: 1;
+            max-width: 200px;
+        }
+        
+        /* Messages */
+        .success-message {
+            background: #d4edda;
+            color: #155724;
+            padding: 15px 25px;
+            border-radius: 10px;
+            margin: 20px 0;
+            text-align: center;
+            border-left: 4px solid #28a745;
+        }
+        
+        .error-message {
+            background: #f8d7da;
+            color: #721c24;
+            padding: 15px 25px;
+            border-radius: 10px;
+            margin: 20px 0;
+            text-align: center;
+            border-left: 4px solid #dc3545;
+        }
+        
+        /* Empty States */
+        .empty-state {
+            text-align: center;
+            padding: 50px 20px;
+            color: #666;
+            grid-column: 1 / -1;
+        }
+        
+        .empty-state img {
+            max-width: 150px;
+            margin-bottom: 20px;
+            opacity: 0.5;
+        }
+        
+        /* Responsive */
+        @media (max-width: 768px) {
+            nav>ul>li {
+                margin-left: 15px;
+            }
+            
+            .recompenses-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .echange-item {
+                grid-template-columns: 1fr;
+                text-align: center;
+            }
+            
+            .echange-details {
+                flex-direction: column;
+                gap: 5px;
+            }
+            
+            .modal-buttons {
+                flex-direction: column;
+            }
+            
+            .btn-confirm,
+            .btn-cancel {
+                max-width: none;
+            }
+        }
+        
+        /* Animations */
+        .pulse {
+            animation: pulse 2s infinite;
+        }
+        
+        @keyframes pulse {
+            0% { transform: scale(1); }
+            50% { transform: scale(1.05); }
+            100% { transform: scale(1); }
+        }
+        
+        /* Footer */
+        footer {
+            background-color: #333;
+            color: white;
+            padding: 40px 20px;
+            margin-top: 80px;
+            text-align: center;
+        }
+        
+        footer>p {
+            margin-top: 15px;
+            color: #ccc;
+        }
+        
+        .footer-menu {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 15px;
+            margin: 20px 0;
+        }
+        
+        .footer-menu>a {
+            color: rgb(48, 197, 48);
+            text-decoration: none;
+        }
+        
+        .footer-menu>a:hover {
+            text-decoration: underline;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <nav>
+            <ul>
+                <li><a href="acceuil.html">Accueil</a></li>
+                <li><a href="signalement.html">Signalement</a></li>
+                <li><a href="carte.php">Carte</a></li>
+                <li><a href="recompenses.php">Récompenses</a></li>
+                <li><a href="profil.php">Profil</a></li>
+                <li><a href="logout.php">Déconnexion</a></li>
+            </ul>
+        </nav>
+    </header>
+
+    <main class="container">
+        <h1 class="page-title">Mes <span>Récompenses</span></h1>
+        
+        <?php if (isset($_SESSION['success'])): ?>
+            <div class="success-message">
+                <?php echo $_SESSION['success']; unset($_SESSION['success']); ?>
+            </div>
+        <?php endif; ?>
+        
+        <?php if (isset($error)): ?>
+            <div class="error-message">
+                <?php echo $error; ?>
+            </div>
+        <?php endif; ?>
+        
+        <!-- Points Banner -->
+        <div class="points-banner">
+            <h2>Votre solde de points</h2>
+            <div class="points-count pulse"><?php echo number_format($user_points, 0, ',', ' '); ?> pts</div>
+            <p class="points-info">
+                <?php echo $user['prenom']; ?>, vous êtes membre depuis le <?php echo date('d/m/Y', strtotime($user['date_inscription'])); ?>
+            </p>
+        </div>
+        
+        <!-- Statistics -->
+        <div class="stats-grid">
+            <div class="stat-card">
+                <div class="stat-value"><?php echo $stats['points_signalements'] ?? 0; ?></div>
+                <div class="stat-label">Points gagnés par signalements</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value"><?php echo abs($stats['points_echanges'] ?? 0); ?></div>
+                <div class="stat-label">Points utilisés en échanges</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value"><?php echo $stats['jours_actifs'] ?? 0; ?></div>
+                <div class="stat-label">Jours d'activité</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value"><?php echo count($echanges); ?></div>
+                <div class="stat-label">Récompenses obtenues</div>
+            </div>
+        </div>
+        
+        <!-- Filters -->
+        <div class="filters-section">
+            <div class="filter-group">
+                <h4>Filtrer par catégorie</h4>
+                <div class="filter-tags">
+                    <button class="filter-tag active" data-category="all">Toutes</button>
+                    <button class="filter-tag" data-category="bon_achat">Bons d'achat</button>
+                    <button class="filter-tag" data-category="cadeau">Cadeaux</button>
+                    <button class="filter-tag" data-category="service">Services</button>
+                    <button class="filter-tag" data-category="reduction">Réductions</button>
+                </div>
+            </div>
+            
+            <?php if (!empty($partenaires)): ?>
+            <div class="filter-group">
+                <h4>Filtrer par partenaire</h4>
+                <div class="partner-filters">
+                    <button class="filter-tag active" data-partner="all">Tous les partenaires</button>
+                    <?php foreach ($partenaires as $partenaire): ?>
+                    <div class="partner-filter" data-partner="<?php echo $partenaire['id']; ?>">
+                        <?php if (!empty($partenaire['logo'])): ?>
+                            <img src="<?php echo $partenaire['logo']; ?>" alt="<?php echo $partenaire['nom']; ?>" class="partner-logo-small">
+                        <?php endif; ?>
+                        <span><?php echo $partenaire['nom']; ?></span>
+                    </div>
+                    <?php endforeach; ?>
+                </div>
+            </div>
+            <?php endif; ?>
+        </div>
+        
+        <!-- Rewards Grid -->
+        <div class="recompenses-grid">
+            <?php if (empty($recompenses)): ?>
+                <div class="empty-state">
+                    <img src="https://cdn-icons-png.flaticon.com/512/4076/4076478.png" alt="Aucune récompense">
+                    <h3>Aucune récompense disponible pour le moment</h3>
+                    <p>Revenez bientôt pour découvrir de nouvelles récompenses!</p>
+                </div>
+            <?php else: ?>
+                <?php foreach ($recompenses as $recompense): 
+                    $is_affordable = $user_points >= $recompense['points_requis'];
+                ?>
+                <div class="recompense-card" 
+                     data-category="<?php echo $recompense['categorie']; ?>" 
+                     data-partner="<?php echo $recompense['partenaire_id'] ?? 0; ?>"
+                     data-points="<?php echo $recompense['points_requis']; ?>">
+                    
+                    <div class="recompense-image">
+                        <?php if (!empty($recompense['image'])): ?>
+                            <img src="<?php echo $recompense['image']; ?>" alt="<?php echo htmlspecialchars($recompense['titre']); ?>">
+                        <?php else: ?>
+                            <div style="font-size: 48px; color: #ccc;">
+                                <?php 
+                                $icons = [
+                                    'bon_achat' => '💰',
+                                    'cadeau' => '🎁',
+                                    'service' => '🛠️',
+                                    'reconnaissance' => '🏆',
+                                    'reduction' => '💸'
+                                ];
+                                echo $icons[$recompense['categorie']] ?? '🎁';
+                                ?>
+                            </div>
+                        <?php endif; ?>
+                        
+                        <?php if ($recompense['quantite_disponible'] > 0): ?>
+                            <div class="recompense-badge">
+                                <?php echo $recompense['quantite_disponible']; ?> restant(s)
+                            </div>
+                        <?php elseif ($recompense['quantite_disponible'] == 0): ?>
+                            <div class="recompense-badge" style="background: #dc3545;">
+                                Épuisé
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                    
+                    <div class="recompense-content">
+                        <span class="recompense-category category-<?php echo $recompense['categorie']; ?>">
+                            <?php 
+                            $categories = [
+                                'bon_achat' => 'Bon d\'achat',
+                                'cadeau' => 'Cadeau',
+                                'service' => 'Service',
+                                'reconnaissance' => 'Reconnaissance',
+                                'reduction' => 'Réduction'
+                            ];
+                            echo $categories[$recompense['categorie']] ?? 'Récompense';
+                            ?>
+                        </span>
+                        
+                        <h3 class="recompense-title"><?php echo htmlspecialchars($recompense['titre']); ?></h3>
+                        <p class="recompense-description"><?php echo htmlspecialchars($recompense['description']); ?></p>
+                        
+                        <?php if ($recompense['conditions']): ?>
+                            <div style="margin: 15px 0; padding: 10px; background: #f8f9fa; border-radius: 8px;">
+                                <small><strong>Conditions:</strong> <?php echo htmlspecialchars($recompense['conditions']); ?></small>
+                            </div>
+                        <?php endif; ?>
+                        
+                        <?php if (!empty($recompense['partenaire_nom'])): ?>
+                        <div class="recompense-partner">
+                            <?php if (!empty($recompense['partenaire_logo'])): ?>
+                                <img src="<?php echo $recompense['partenaire_logo']; ?>" 
+                                     alt="<?php echo htmlspecialchars($recompense['partenaire_nom']); ?>" 
+                                     class="partner-logo">
+                            <?php endif; ?>
+                            <div class="partner-info">
+                                <h5><?php echo htmlspecialchars($recompense['partenaire_nom']); ?></h5>
+                                <?php if ($recompense['partenaire_secteur']): ?>
+                                    <p><?php echo htmlspecialchars($recompense['partenaire_secteur']); ?></p>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                        <?php endif; ?>
+                        
+                        <div class="recompense-footer">
+                            <div class="points-badge <?php echo $is_affordable ? '' : 'disabled'; ?>">
+                                <?php echo number_format($recompense['points_requis'], 0, ',', ' '); ?> pts
+                            </div>
+                            
+                            <button type="button" 
+                                    class="btn-echanger <?php echo $is_affordable ? '' : 'disabled'; ?>"
+                                    onclick="<?php echo $is_affordable ? "confirmEchange({$recompense['id']}, '" . addslashes($recompense['titre']) . "', {$recompense['points_requis']})" : ''; ?>"
+                                    <?php echo !$is_affordable ? 'disabled' : ''; ?>>
+                                <span>🎁</span>
+                                <?php echo $is_affordable ? 'Échanger' : 'Points insuffisants'; ?>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                <?php endforeach; ?>
+            <?php endif; ?>
+        </div>
+        
+        <!-- Exchange History -->
+        <div class="echanges-section">
+            <div class="section-title">
+                <h3>Mes échanges de récompenses</h3>
+                <span><?php echo count($echanges); ?> échange(s)</span>
+            </div>
+            
+            <?php if (empty($echanges)): ?>
+                <div class="empty-state" style="padding: 30px;">
+                    <p>Aucun échange effectué pour le moment.</p>
+                    <p>Échangez vos premiers points pour apparaître ici!</p>
+                </div>
+            <?php else: ?>
+                <div class="echanges-list">
+                    <?php foreach ($echanges as $echange): ?>
+                    <div class="echange-item">
+                        <div class="echange-image">
+                            <?php if (!empty($echange['image'])): ?>
+                                <img src="<?php echo $echange['image']; ?>" alt="<?php echo htmlspecialchars($echange['titre']); ?>">
+                            <?php else: ?>
+                                <div>🎁</div>
+                            <?php endif; ?>
+                        </div>
+                        
+                        <div class="echange-info">
+                            <h4><?php echo htmlspecialchars($echange['titre']); ?></h4>
+                            <?php if ($echange['partenaire_nom']): ?>
+                                <p style="color: #666; margin-bottom: 5px;"><?php echo htmlspecialchars($echange['partenaire_nom']); ?></p>
+                            <?php endif; ?>
+                            
+                            <div class="echange-details">
+                                <span>Échangé le: <?php echo $echange['date_echange_format']; ?></span>
+                                <?php if ($echange['date_expiration_format']): ?>
+                                    <span>| Expire le: <?php echo $echange['date_expiration_format']; ?></span>
+                                <?php endif; ?>
+                                <span>| Points: <?php echo $echange['points_utilises']; ?></span>
+                            </div>
+                            
+                            <span class="echange-status <?php echo $echange['statut_class']; ?>">
+                                <?php echo $echange['statut_text']; ?>
+                            </span>
+                        </div>
+                        
+                        <?php if ($echange['statut'] == 'valide'): ?>
+                            <div class="echange-code">
+                                <?php echo $echange['code_echange']; ?>
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                    <?php endforeach; ?>
+                </div>
+            <?php endif; ?>
+        </div>
+    </main>
+
+    <!-- Confirmation Modal -->
+    <div id="confirmationModal" class="modal">
+        <div class="modal-content">
+            <button class="modal-close" onclick="closeModal()">×</button>
+            
+            <div class="modal-icon">🎁</div>
+            <h3>Confirmer l'échange</h3>
+            
+            <p>Vous allez utiliser <span id="modalPoints" style="color: #ff9900; font-weight: bold;"></span> points pour obtenir :</p>
+            <p style="font-size: 18px; margin: 15px 0; color: #333; font-weight: bold;" id="modalRecompense"></p>
+            
+            <p style="color: #666; font-size: 14px; margin-top: 20px;">
+                ⚠️ Cette action est irréversible. Après confirmation, les points seront déduits de votre solde.
+            </p>
+            
+            <div class="modal-buttons">
+                <form id="echangeForm" method="POST" style="display: contents;">
+                    <input type="hidden" name="recompense_id" id="modalRecompenseId">
+                    <input type="hidden" name="echanger" value="1">
+                    <button type="submit" class="btn-confirm">Oui, échanger maintenant</button>
+                </form>
+                <button type="button" class="btn-cancel" onclick="closeModal()">Annuler</button>
+            </div>
+        </div>
+    </div>
+
+    <footer>
+        <h2><span style="color: rgb(48, 197, 48);">ECO</span>PARAKOU</h2>
+        <p>Une plateforme pour une ville plus propre et durable.</p>
+        <div class="footer-menu">
+            <a href="acceuil.html">Accueil</a>
+            <a href="signalement.html">Signalement</a>
+            <a href="carte.php">Carte</a>
+            <a href="recompenses.php">Récompenses</a>
+            <a href="contact.php">Contact</a>
+            <a href="profil.php">Profil</a>
+            <a href="logout.php">Déconnexion</a>
+        </div>
+        <p>@2025 EcoParakou. Tous droits réservés.</p>
+    </footer>
+
+    <script>
+        // Initialisation des filtres
+        document.addEventListener('DOMContentLoaded', function() {
+            // Filtres par catégorie
+            document.querySelectorAll('.filter-tag').forEach(tag => {
+                tag.addEventListener('click', function() {
+                    // Mettre à jour l'état actif
+                    document.querySelectorAll('.filter-tag').forEach(t => t.classList.remove('active'));
+                    this.classList.add('active');
+                    
+                    const category = this.dataset.category;
+                    const partnerFilter = document.querySelector('[data-partner].active')?.dataset.partner || 'all';
+                    
+                    filterRewards(category, partnerFilter);
+                });
+            });
+            
+            // Filtres par partenaire
+            document.querySelectorAll('.partner-filter, [data-partner="all"]').forEach(filter => {
+                filter.addEventListener('click', function() {
+                    // Mettre à jour l'état actif
+                    document.querySelectorAll('[data-partner]').forEach(f => f.classList.remove('active'));
+                    this.classList.add('active');
+                    
+                    const category = document.querySelector('.filter-tag.active').dataset.category;
+                    const partner = this.dataset.partner;
+                    
+                    filterRewards(category, partner);
+                });
+            });
+        });
+        
+        function filterRewards(category, partner) {
+            const cards = document.querySelectorAll('.recompense-card');
+            let visibleCount = 0;
+            
+            cards.forEach(card => {
+                const cardCategory = card.dataset.category;
+                const cardPartner = card.dataset.partner || '0';
+                
+                const categoryMatch = category === 'all' || cardCategory === category;
+                const partnerMatch = partner === 'all' || cardPartner === partner;
+                
+                if (categoryMatch && partnerMatch) {
+                    card.style.display = 'block';
+                    visibleCount++;
+                    
+                    // Animation d'apparition
+                    card.style.animation = 'none';
+                    setTimeout(() => {
+                        card.style.animation = 'modalSlideIn 0.3s ease';
+                    }, 10);
+                } else {
+                    card.style.display = 'none';
+                }
+            });
+            
+            // Afficher un message si aucun résultat
+            const emptyState = document.querySelector('.empty-state');
+            if (visibleCount === 0 && emptyState) {
+                emptyState.style.display = 'block';
+            } else if (emptyState) {
+                emptyState.style.display = 'none';
+            }
+        }
+        
+        // Modal de confirmation d'échange
+        let currentRecompenseId = null;
+        
+        function confirmEchange(recompenseId, recompenseTitre, points) {
+            currentRecompenseId = recompenseId;
+            
+            document.getElementById('modalRecompenseId').value = recompenseId;
+            document.getElementById('modalRecompense').textContent = recompenseTitre;
+            document.getElementById('modalPoints').textContent = points.toLocaleString();
+            
+            const modal = document.getElementById('confirmationModal');
+            modal.style.display = 'flex';
+            
+            // Empêcher le défilement du body
+            document.body.style.overflow = 'hidden';
+        }
+        
+        function closeModal() {
+            const modal = document.getElementById('confirmationModal');
+            modal.style.display = 'none';
+            document.body.style.overflow = 'auto';
+        }
+        
+        // Fermer la modal en cliquant à l'extérieur
+        window.onclick = function(event) {
+            const modal = document.getElementById('confirmationModal');
+            if (event.target === modal) {
+                closeModal();
+            }
+        }
+        
+        // Fermer la modal avec la touche Escape
+        document.addEventListener('keydown', function(event) {
+            if (event.key === 'Escape') {
+                closeModal();
+            }
+        });
+        
+        // Animation de compteur de points
+        function animatePointsCounter(targetElement, start, end, duration) {
+            const element = targetElement;
+            const range = end - start;
+            const increment = end > start ? 1 : -1;
+            const stepTime = Math.abs(Math.floor(duration / range));
+            let current = start;
+            
+            const timer = setInterval(function() {
+                current += increment;
+                element.textContent = current.toLocaleString() + ' pts';
+                
+                if (current === end) {
+                    clearInterval(timer);
+                }
+            }, stepTime);
+        }
+        
+        // Si des points ont changé, animer le compteur
+        <?php if (isset($_SESSION['points_updated'])): ?>
+            const pointsElement = document.querySelector('.points-count');
+            const currentPoints = parseInt(pointsElement.textContent.replace(/\s+|pts/g, ''));
+            animatePointsCounter(pointsElement, currentPoints - 100, currentPoints, 1000);
+        <?php unset($_SESSION['points_updated']); endif; ?>
+    </script>
+</body>
+</html>
